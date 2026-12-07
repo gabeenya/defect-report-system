@@ -25,7 +25,13 @@ const SMTP_USER = (Deno.env.get("SMTP_USER") ?? "").trim();
 const SMTP_PASSWORD = (Deno.env.get("SMTP_PASSWORD") ?? "").trim();
 const SMTP_FROM = (Deno.env.get("SMTP_FROM") ?? "").trim() || SMTP_USER;
 
-// 발송 메일 제목: "[브랜드명][매장명] 하자개선요청서" (매장 정보는 DB의 매장 기준)
+// 브랜드별 자동 참조(CC): 해당 브랜드 매장에서 발송하는 모든 요청서 메일에 참조로 추가
+// 브랜드를 추가하려면 "브랜드명": ["메일주소", ...] 형식으로 한 줄 추가 후 재배포
+const BRAND_CC: Record<string, string[]> = {
+  "애슐리퀸즈": ["ahn_taehyuk01@eland.co.kr"],
+};
+
+// 발송 메일 제목:"[브랜드명][매장명] 하자개선요청서" (매장 정보는 DB의 매장 기준)
 function mailSubject(brand: string, storeName: string) {
   return `[${brand || "이랜드이츠"}]${storeName ? `[${storeName}]` : ""} 하자개선요청서`;
 }
@@ -132,6 +138,8 @@ async function handle(req: Request): Promise<Response> {
     const storeName: string = row.stores?.store_name || "";
     const managerName: string = row.stores?.manager_name || "";
     const workDate = formatKoreanDate(row.work_date);
+    // 수신자와 같은 주소는 참조에서 제외 (중복 수신 방지)
+    const cc = (BRAND_CC[brand] ?? []).filter((a) => a.toLowerCase() !== to.toLowerCase());
 
     // 2) Storage에서 문서 다운로드 (service role — 정책 우회)
     const { data: fileData, error: dlErr } = await supabaseAdmin
@@ -161,6 +169,7 @@ async function handle(req: Request): Promise<Response> {
     await client.send({
       from: SMTP_FROM,
       to,
+      ...(cc.length ? { cc } : {}),
       replyTo,
       subject: encodeHeaderUtf8(mailSubject(brand, storeName)),
       content:
