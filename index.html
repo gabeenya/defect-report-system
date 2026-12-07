@@ -88,6 +88,8 @@
   .filter-grid select,.filter-grid input{padding:8px 10px; font-size:14px; background:#fff;}
   .filter-foot{display:flex; justify-content:space-between; align-items:center; margin-top:10px;}
   body:not(.is-master) .master-only{display:none !important;}
+  body:not(.is-owner) .owner-only{display:none !important;}
+  .link.danger{color:#c0392b; margin-left:8px;}
   body.is-master .viewer-only{display:none !important;}
   .code-box{
     margin-top:14px; padding:16px; text-align:center; border:2px dashed var(--accent);
@@ -185,7 +187,7 @@
   <div id="screen-admin-accounts" class="card hidden">
     <div class="topbar"><h2 style="margin:0;">컨트롤타워 계정 관리</h2><span class="link" onclick="showScreen('admin')">이전화면으로</span></div>
     <table class="list" id="adminListTable">
-      <thead><tr><th>아이디</th><th>이름</th><th>소속 브랜드</th><th>마스터 권한</th><th>생성일</th><th></th></tr></thead>
+      <thead><tr><th>아이디</th><th>이름</th><th>소속 브랜드</th><th>마스터 권한</th><th>생성일</th><th class="owner-only"></th></tr></thead>
       <tbody></tbody>
     </table>
     <h2 style="margin-top:24px;">컨트롤타워 계정 추가</h2>
@@ -575,7 +577,7 @@ function goHome(){
   adminSubmissions = [];
   adminAuth = null;
   adminInfo = null;
-  document.body.classList.remove('is-master');
+  document.body.classList.remove('is-master', 'is-owner');
   document.getElementById('storeBadge').textContent = '매장 접속 필요';
   document.getElementById('logoutBtn').style.display='none';
   showScreen('entry');
@@ -616,6 +618,7 @@ async function adminLogin(){
     const { admin } = await callAdminAction('verify');
     adminInfo = admin;
     document.body.classList.toggle('is-master', admin.role === 'master');
+    document.body.classList.toggle('is-owner', admin.owner === true); // 삭제 버튼은 기본 마스터에게만 표시
     document.getElementById('adminWho').textContent =
       `${admin.name} (${admin.login_id}) · ${admin.role === 'master' ? '마스터 관리자' : `컨트롤타워 · 소속 브랜드: ${admin.brand || '미지정 — 마스터 관리자에게 지정 요청'}`}`;
     // 매장 수정 화면의 브랜드 선택지는 내가 관리할 수 있는 브랜드만
@@ -665,7 +668,7 @@ async function loadAdminList(){
     </select></td>
     <td><input type="checkbox" ${a.is_master?'checked':''} onchange="updateAdminMaster('${a.id}', '${escapeHtml(a.login_id)}', this)" style="width:auto; margin:0;"></td>
     <td>${formatDateTime(a.created_at).slice(0,10)}</td>
-    <td><span class="link" onclick="deleteAdmin('${a.id}', '${escapeHtml(a.login_id)}')">삭제</span></td>
+    <td class="owner-only"><span class="link danger" onclick="deleteAdmin('${a.id}', '${escapeHtml(a.login_id)}')">삭제</span></td>
   </tr>`).join('');
 }
 
@@ -876,8 +879,25 @@ function renderStoreList(){
   tbody.innerHTML = list.map(s=>`<tr>
     <td><b>${escapeHtml(s.store_code)}</b></td><td>${escapeHtml(s.store_name)}</td><td>${escapeHtml(s.brand)}</td>
     <td>${escapeHtml(s.manager_name)}</td><td>${escapeHtml(s.manager_email)}</td><td>${formatDateTime(s.created_at).slice(0,10)}</td>
-    <td><span class="link" onclick="openStoreForm('${s.id}')">수정</span></td>
+    <td style="white-space:nowrap;"><span class="link" onclick="openStoreForm('${s.id}')">수정</span><span class="link danger owner-only" onclick="deleteStore('${s.id}')">삭제</span></td>
   </tr>`).join('');
+}
+
+// 매장 삭제 (기본 마스터 전용): 발송 이력·요청서 파일까지 함께 삭제되므로 매장코드를 직접 입력해 2차 확인
+async function deleteStore(id){
+  const s = adminStores.find(x=>x.id===id);
+  if(!s) return;
+  if(!confirm(`'${s.store_name}' (${s.store_code}) 매장을 삭제하시겠습니까?\n\n이 매장의 발송 이력과 요청서·사진 파일도 모두 함께 삭제되며 되돌릴 수 없습니다.`)) return;
+  const typed = prompt(`확인을 위해 매장코드 '${s.store_code}'를 그대로 입력해 주십시오.`);
+  if(typed === null) return;
+  if(typed.trim().toUpperCase() !== s.store_code.toUpperCase()){ toast('매장코드가 일치하지 않아 삭제하지 않았습니다.'); return; }
+  try{
+    await callAdminAction('delete_store', { id });
+    toast('매장이 삭제되었습니다.');
+    await loadStoreList();
+  }catch(e){
+    toast('삭제에 실패했습니다. ' + e.message);
+  }
 }
 
 /* ---- CSV 다운로드 (엑셀에서 한글이 깨지지 않도록 UTF-8 BOM 포함) ---- */
@@ -1145,8 +1165,22 @@ async function loadSubList(){
   tbody.innerHTML = subcontractors.map(s=>`
     <tr>
       <td>${escapeHtml(s.company_name)}</td><td>${escapeHtml(s.site_manager_name)}</td><td>${escapeHtml(s.email)}</td>
-      <td><span class="link" onclick="openSubForm(subcontractors.find(x=>x.id==='${s.id}'))">수정</span></td>
+      <td style="white-space:nowrap;"><span class="link" onclick="openSubForm(subcontractors.find(x=>x.id==='${s.id}'))">수정</span><span class="link danger owner-only" onclick="deleteSub('${s.id}')">삭제</span></td>
     </tr>`).join('');
+}
+
+// 수급사 삭제 (기본 마스터 전용). 발송 이력이 있는 수급사는 서버에서 거부
+async function deleteSub(id){
+  const s = subcontractors.find(x=>x.id===id);
+  if(!s) return;
+  if(!confirm(`수급사 '${s.company_name} - ${s.site_manager_name}' (${s.email})을(를) 삭제하시겠습니까?\n모든 브랜드 매장의 수급사 선택 목록에서 사라집니다.`)) return;
+  try{
+    await callAdminAction('delete_subcontractor', { id });
+    toast('수급사가 삭제되었습니다.');
+    await loadSubList();
+  }catch(e){
+    toast('삭제에 실패했습니다. ' + e.message);
+  }
 }
 
 async function downloadSubCsv(){

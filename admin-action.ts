@@ -21,8 +21,10 @@
 //   - 관리자 수정 action (브랜드 무관):
 //       save_subcontractor
 //   - 마스터 전용 action:
-//       update_submission, list_admins, create_admin, update_admin_brand, update_admin_master, delete_admin,
+//       update_submission, list_admins, create_admin, update_admin_brand, update_admin_master,
 //       list_store_requests, approve_store_request, reject_store_request
+//   - 기본 마스터(ADMIN_ID) 전용 삭제 action (마스터 권한을 받은 추가 계정도 불가):
+//       delete_store(매장 + 그 매장의 발송 이력·파일), delete_subcontractor(발송 이력 없을 때만), delete_admin
 //         (승인 시 매장코드 생성 + 신청서의 매장 담당자 이메일로 코드 발송)
 //
 // 로그인:
@@ -194,13 +196,14 @@ function safeEqual(a: string, b: string) {
 }
 
 // brand: 일반 관리자의 소속 브랜드 (마스터는 null = 전체 브랜드)
-type Admin = { role: "master" | "admin"; login_id: string; name: string; brand: string | null };
+// owner: 기본 마스터(Secrets의 ADMIN_ID 계정)만 true — 삭제 권한은 owner에게만 있음
+type Admin = { role: "master" | "admin"; login_id: string; name: string; brand: string | null; owner: boolean };
 
 async function authenticate(loginId: string, password: string): Promise<Admin | null> {
   if (!loginId || !password) return null;
   if (loginId === ADMIN_ID) {
     return ADMIN_PASSWORD && safeEqual(password, ADMIN_PASSWORD)
-      ? { role: "master", login_id: ADMIN_ID, name: "마스터 관리자", brand: null }
+      ? { role: "master", login_id: ADMIN_ID, name: "마스터 관리자", brand: null, owner: true }
       : null;
   }
   const { data } = await supabaseAdmin
@@ -213,8 +216,8 @@ async function authenticate(loginId: string, password: string): Promise<Admin | 
   if (!safeEqual(hash, data.password_hash)) return null;
   // 마스터 권한이 부여된 계정은 기본 마스터와 동일한 권한 (전체 브랜드)
   return data.is_master
-    ? { role: "master", login_id: data.login_id, name: data.name, brand: null }
-    : { role: "admin", login_id: data.login_id, name: data.name, brand: data.brand ?? null };
+    ? { role: "master", login_id: data.login_id, name: data.name, brand: null, owner: false }
+    : { role: "admin", login_id: data.login_id, name: data.name, brand: data.brand ?? null, owner: false };
 }
 
 /* ---------------- 매장 ---------------- */
@@ -634,6 +637,48 @@ async function deleteAdmin(payload: any, me: Admin) {
   return json({ ok: true });
 }
 
+/* ---------------- 삭제 (기본 마스터 전용) ---------------- */
+// 매장 삭제: 그 매장의 발송 이력과 Storage 파일(요청서 PDF·사진)까지 함께 삭제 (되돌릴 수 없음)
+// deno-lint-ignore no-explicit-any
+async function deleteStore(payload: any) {
+  const id = str(payload?.id);
+  if (!id) return text("삭제할 매장이 지정되지 않았습니다.", 400);
+  const { data: store } = await supabaseAdmin.from("stores").select("id").eq("id", id).maybeSingle();
+  if (!store) return text("이미 삭제되었거나 존재하지 않는 매장입니다.", 404);
+
+  const { error: subErr } = await supabaseAdmin.from("submissions").delete().eq("store_id", id);
+  if (subErr) throw new Error(subErr.message);
+  const { error } = await supabaseAdmin.from("stores").delete().eq("id", id);
+  if (error) throw new Error(error.message);
+
+  // 파일은 매장 id 폴더에 모여 있음. DB 삭제 후 정리 (실패해도 매장 삭제 결과는 유지)
+  try {
+    for (;;) {
+      const { data: files } = await supabaseAdmin.storage.from(BUCKET).list(id, { limit: 100 });
+      if (!files?.length) break;
+      const { error: rmErr } = await supabaseAdmin.storage.from(BUCKET).remove(files.map((f) => `${id}/${f.name}`));
+      if (rmErr) break;
+    }
+  } catch (_) { /* 남은 파일은 Storage 화면에서 정리 가능 */ }
+  return json({ ok: true });
+}
+
+// 수급사 삭제: 발송 이력이 남아 있으면 이력의 수급사 정보가 사라지므로 차단
+// deno-lint-ignore no-explicit-any
+async function deleteSubcontractor(payload: any) {
+  const id = str(payload?.id);
+  if (!id) return text("삭제할 수급사가 지정되지 않았습니다.", 400);
+  const { count, error: cntErr } = await supabaseAdmin
+    .from("submissions").select("id", { count: "exact", head: true }).eq("subcontractor_id", id);
+  if (cntErr) throw new Error(cntErr.message);
+  if (count) {
+    return text(`이 수급사로 발송한 이력이 ${count}건 있어 삭제할 수 없습니다. 발송 이력의 수급사를 다른 수급사로 수정한 뒤 삭제해 주십시오.`, 409);
+  }
+  const { error } = await supabaseAdmin.from("subcontractors").delete().eq("id", id);
+  if (error) throw new Error(error.message);
+  return json({ ok: true });
+}
+
 /* ---------------- 매장 (매장코드로 인증) ---------------- */
 type Store = { id: string; store_code: string; store_name: string; brand: string; manager_name: string };
 
@@ -849,8 +894,17 @@ async function handle(req: Request): Promise<Response> {
     create_admin: createAdmin,
     update_admin_brand: updateAdminBrand,
     update_admin_master: updateAdminMaster,
+  };
+  // ---------- 삭제 action (기본 마스터 전용) ----------
+  const OWNER_ACTIONS: Record<string, (p: unknown, me: Admin) => Promise<Response>> = {
+    delete_store: deleteStore,
+    delete_subcontractor: deleteSubcontractor,
     delete_admin: deleteAdmin,
   };
+  if (action in OWNER_ACTIONS) {
+    if (!admin.owner) return text("삭제는 기본 마스터 관리자만 할 수 있습니다.", 403);
+    return await OWNER_ACTIONS[action](payload, admin);
+  }
   if (action in MASTER_ACTIONS) {
     if (admin.role !== "master") return text("마스터 관리자만 수정할 수 있습니다.", 403);
     return await MASTER_ACTIONS[action](payload, admin);
